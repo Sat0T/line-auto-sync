@@ -6,11 +6,13 @@
 
 既存CLIのdoctor/deploy/ui-statusはLINEログイン不要。ui-statusはJSTとLockSignalの取得だけで、DB観測mainを実行しない。変更前のstart/status/fetch/stopは配送worker/profile専用だったため、旧N1/N2や既存DB/通信試験を代用せず、本人が求める管理経路の実機検証に必要な無送信modeだけを追加した。ロック命令はSSH後に実在するnative toolを確認して選ぶ。命令の終了と実画面の状態を分け、未校正信号をロック証明にしない。
 
-上記不足への変更として明示的`--management-only`と送信機能を持たないheartbeat helperを実装した。新規の管理base/label・3ファイルkitを使い、既存のSSH/deploy/journal/固定root setup/両domainの独立した停止と照会を再利用。配送用kit/base、LINE起動・解除後DB読取りは拒否。worker30秒、supervisor45秒、子停止を含む猶予50秒の設計で、start前の永続実行窓とmonotonic/壁時計で切断・resume後の期限超過を扱う。OS停止中の絶対wall-clock保証や実機成功にはしない。変更直結のローカル検証と独立レビューは成功。テスト側のsignal handlerが他の試験へ残らないようfixtureも閉じ込めた。必要なCIと最終kit/手順の版照合は結果確定後に追記する。[実行順序と判定](UI_CONTROL_NEXT.md)を参照。既存の鍵/登録セット/旧kitは不変更、実機起動なし。
+上記不足への変更として明示的`--management-only`と送信機能を持たないheartbeat helperを実装した。新規の管理base/label・3ファイルkitを使い、既存のSSH/deploy/journal/固定root setup/両domainの独立した停止と照会を再利用。配送用kit/base、LINE起動・解除後DB読取りは拒否。worker30秒、supervisor45秒、子停止を含む猶予50秒の設計で、start前の永続実行窓とmonotonic/壁時計で切断・resume後の期限超過を扱う。OS停止中の絶対wall-clock保証や実機成功にはしない。変更直結のローカル検証と独立レビューは成功。テスト側のsignal handlerが他の試験へ残らないようfixtureも閉じ込めた。コード0c8d2f0の[CI run 46912954588](https://github.com/Sat0T/line-auto-sync/actions/runs/46912954588)は全6ジョブ成功。新しい管理kitを別の私用保存先へ作り、3ファイルと生成bootstrapが最終ソースに一致することを確認。私用planに同一run/base/journal、送信0・LINEアクセス0、起動1回・再試行0、期限と停止条件、具体的なPC再開コマンドを保存した。[実行順序と判定](UI_CONTROL_NEXT.md)を参照。既存の鍵/登録セット/旧kitは不変更、実機起動なし。
 
 自然起動証拠の新しい限定経路として、Cloud試験結果メールのmetadataヘッダーだけを1回確認。ChatGPTのnative実行ID/起動理由の項目は無く、Gmail IDやMessage-Idを代用しない。本文の再照合・同じ会話履歴の再検索・再送・再解析・即時実行なし。この経路の再試行も不要。11月25日のCloud機能上成功は下記のまま維持する。
 
 LINE公式ではPCはサブ端末で、PCをiPadの認証元にする手順は確認できない。[iPadのサブ端末ログイン](https://help.line.me/line/smartphone/pc?contentId=20018574&lang=ja)には登録済みメール/パスワード経路もあるが、追加認証を求められる場合はメイン端末が必要。今回のiPadで追加認証が必要かは未確認で、ログイン試行はしない。主端末への引継ぎを代用しない。
+
+本人の最後の回答は初回①〜⑤が未実行で、その後の成功表示・端末fingerprintはまだ受領していない。従ってSSH認証、管理CLIの実機成功、ロック命令、ジョブ起動/終了/ログ回収/登録解除は未確認。残る入口はLINE再ログインではなく、既存①〜⑤による初回接続認証。結果を受領したら同じplanでdoctor/実nativeパス確認/配置へ進み、配置した新bootstrapのsudoだけを本人へ案内する。現在の権限・接続で進められる管理準備と新しい証拠経路の確認はここまで完了。追加の無関係な実装や旧試験の繰返しはせず、配送と日常運転の実機検証はLINE再ログイン後に再開する。PR未マージ・PC版LINE無操作。
 
 ---
 
