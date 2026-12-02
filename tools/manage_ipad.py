@@ -22,8 +22,11 @@ if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}',run):
     raise RuntimeError('invalid_run')
 root=pathlib.Path('/var/mobile/las-managed')
 stage=root/run
+management=q.get('mode')=='management-only'
+if q.get('mode') not in (None,'management-only'):raise RuntimeError('unsupported_management_mode')
 base_name=q.get('base','/var/mobile/las-lock-n1')
-if not re.fullmatch(r'/var/mobile/las-lock-[a-z0-9-]{1,40}',base_name):
+prefix='management' if management else 'lock'
+if not re.fullmatch(r'/var/mobile/las-'+prefix+r'-[a-z0-9-]{1,40}',base_name):
     raise RuntimeError('invalid_trial_base')
 base=pathlib.Path(base_name)
 for p in (root,stage,base):
@@ -60,43 +63,58 @@ def native_line_launch(os_version):
     return dict(record,supported=True)
 def verify_stage():
     saved=json.loads((stage/'manifest.json').read_text())
+    if management and set(saved)!={'tools/management_probe.py','tools/observe_line_db.py','tools/root_bootstrap.py'}:
+        raise RuntimeError('management_only_kit_required')
     for name,digest in saved.items():
         p=stage/name
         if p.is_symlink() or hashlib.sha256(p.read_bytes()).hexdigest()!=digest:
             raise RuntimeError('staged_version_changed')
 def run_helper(action):
-    args=['/var/jb/usr/bin/python3',str(stage/'tools/keep_lock_delivery.py'),action,'--base',str(base)]
-    if action=='prepare': args+=['--baseline',q['baseline'],'--runtime',str(stage/'runtime')]
+    helper='management_probe.py' if management else 'keep_lock_delivery.py'
+    args=['/var/jb/usr/bin/python3',str(stage/'tools'/helper),action,'--base',str(base)]
+    if action=='prepare' and not management: args+=['--baseline',q['baseline'],'--runtime',str(stage/'runtime')]
     r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45 if action=='prepare' else 8)
     if r.returncode: raise RuntimeError('helper_'+action+'_failed')
     return r.stdout.decode('utf-8')
-def descriptor():
+def descriptor(action):
     source=base/'worker.plist'
     spec=plistlib.loads(source.read_bytes())
     label=spec.get('Label','')
-    if not re.fullmatch(r'com\.sat0t\.line-auto-sync\.lock-[a-z0-9-]{1,40}',label):
+    if not re.fullmatch(r'com\.sat0t\.line-auto-sync\.'+prefix+r'-[a-z0-9-]{1,40}',label):
         raise RuntimeError('unexpected_job_label')
     if label!='com.sat0t.line-auto-sync.'+base.name.removeprefix('las-'):
         raise RuntimeError('job_label_base_mismatch')
     if spec.get('UserName')!='mobile' or spec.get('KeepAlive',False) is not False:
         raise RuntimeError('unsafe_job_specification')
-    expected=['/var/jb/usr/bin/python3',str(base/'tools/keep_lock_delivery.py'),'supervise','--base',str(base)]
+    helper='management_probe.py' if management else 'keep_lock_delivery.py'
+    expected=['/var/jb/usr/bin/python3',str(base/'tools'/helper),'supervise','--base',str(base)]
     if spec.get('ProgramArguments')!=expected:
         raise RuntimeError('unexpected_job_program')
-    plan=json.loads((base/'plan.json').read_text())
-    limits={'send_max':1,'retries':0,'observe_seconds':180,'hard_limit_seconds':240,
-            'stop_upper_seconds':250,'protocol':'legacy-OK'}
-    if any(plan.get(k)!=v for k,v in limits.items()): raise RuntimeError('unexpected_trial_limits')
+    if not management or action in ('install','start'):
+        plan=json.loads((base/'plan.json').read_text())
+        limits=({'purpose':'management-only','work_seconds':30,'hard_seconds':45,'stop_upper_seconds':50,
+                 'interval_seconds':5,'external_send':False,'line_access':False} if management else
+                {'send_max':1,'retries':0,'observe_seconds':180,'hard_limit_seconds':240,
+                 'stop_upper_seconds':250,'protocol':'legacy-OK'})
+        if any(plan.get(k)!=v for k,v in limits.items()): raise RuntimeError('unexpected_trial_limits')
+        if management:
+            actual=base/'tools/management_probe.py'
+            reviewed=stage/'tools/management_probe.py'
+            if actual.is_symlink() or actual.read_bytes()!=reviewed.read_bytes():raise RuntimeError('management_helper_changed')
+            if plan.get('helper_sha256')!=hashlib.sha256(actual.read_bytes()).hexdigest():raise RuntimeError('management_helper_changed')
     return source,label
 def privileged(action):
-    source,label=descriptor()
+    source,label=descriptor(action)
     request={'action':action,'source':str(source),'label':label,
              'sha256':hashlib.sha256(source.read_bytes()).hexdigest()}
+    if management:request['mode']='management-only'
     r=subprocess.run(['sudo','-n','/var/jb/usr/bin/python3','/var/root/las-managed-control.py'],input=json.dumps(request).encode(),
                      stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
     if r.returncode: raise RuntimeError('noninteractive_root_or_job_control_unavailable')
     return json.loads(r.stdout)
 action=q['action']
+if management and action in ('launch-line','post-unlock-once'):
+    raise RuntimeError('management_mode_has_no_line_action')
 if action=='doctor':
     os_version=plistlib.loads(pathlib.Path('/System/Library/CoreServices/SystemVersion.plist').read_bytes()).get('ProductVersion')
     p=subprocess.run(['sudo','-n','/var/jb/usr/bin/python3','/var/root/las-managed-control.py'],
@@ -106,10 +124,13 @@ if action=='doctor':
     emit({'connected':True,'uid':os.getuid(),'python':list(sys.version_info[:3]),'os_version':os_version,
           'noninteractive_root_available':bridge.get('fixed_root_bridge') is True,
           'root_bridge_setup_required':bridge.get('fixed_root_bridge') is not True,
+          'management_only_bridge_available':bridge.get('management_only_supported') is True,
           'ui_tools':{n:shutil.which(n) is not None for n in ('uiopen','activator','notifyutil','lockdevice')},
           'screen_lock_verified':False,'unlock_automation':'unsupported_no_passcode_storage'})
 elif action=='deploy':
     files=q['files']
+    if management and set(files)!={'tools/management_probe.py','tools/observe_line_db.py','tools/root_bootstrap.py'}:
+        raise RuntimeError('management_only_kit_required')
     if not 1<=len(files)<=100: raise RuntimeError('invalid_deployment_size')
     for name,value in files.items():
         p=pathlib.PurePosixPath(name)
@@ -134,7 +155,7 @@ elif action=='deploy':
         put_new(stage/'manifest.json',json.dumps(expected,sort_keys=True).encode())
         emit({'deployed':True,'reconciled':False,'files':len(expected)})
 elif action=='prepare':
-    if not re.fullmatch(r'/var/mobile/las-[a-z0-9-]+',q.get('baseline','')):
+    if not management and not re.fullmatch(r'/var/mobile/las-[a-z0-9-]+',q.get('baseline','')):
         raise RuntimeError('invalid_baseline')
     if not (stage/'manifest.json').is_file(): raise RuntimeError('deployment_required')
     verify_stage()
@@ -144,7 +165,7 @@ elif action=='prepare':
     else:
         put_new(marker,json.dumps({'attempted_at':time.time()}).encode())
         run_helper('prepare')
-    if json.loads((base/'config/config.json').read_text()).get('enabled') is not False:
+    if not management and json.loads((base/'config/config.json').read_text()).get('enabled') is not False:
         raise RuntimeError('prepared_profile_not_disabled')
     result=privileged('install')
     emit({'prepared':True,'root_plist_verified':result['installed'],'started':False})
@@ -171,11 +192,14 @@ elif action=='start':
     marker=stage/'start-attempt.json'
     if marker.exists(): raise RuntimeError('start_already_attempted_reconcile_only')
     put_new(marker,json.dumps({'attempted_at':time.time()}).encode())
+    if management:run_helper('arm')
     result=privileged('start')
     emit({'start_command_accepted':result['started'],'run_completed':False,'delivery_proven':False})
 elif action=='status':
-    emit({'job':privileged('status'),'helper_status_private':run_helper('status'),
-          'start_attempted':(stage/'start-attempt.json').exists()})
+    job=privileged('status')
+    state=run_helper('status')
+    emit(dict({'job':job,'start_attempted':(stage/'start-attempt.json').exists()},
+              **({'management_status':json.loads(state)} if management else {'helper_status_private':state})))
 elif action=='post-unlock-once':
     if not privileged('status')['unregistered_in_checked_domains']:
         raise RuntimeError('unregister_and_confirm_stopped_before_post_unlock_read')
@@ -186,7 +210,9 @@ elif action=='stop':
         run_helper('stop'); helper_stop=True
     except Exception: pass
     result={'job':privileged('stop'),'helper_stop_command_accepted':helper_stop}
-    try: result['helper_status_private']=run_helper('status')
+    try:
+        state=run_helper('status')
+        result['management_status' if management else 'helper_status_private']=json.loads(state) if management else state
     except Exception: result['helper_status_unavailable']=True
     emit(result)
 elif action=='fetch':
@@ -195,7 +221,7 @@ elif action=='fetch':
         if p.is_symlink() or not p.is_file(): continue
         if p.suffix=='.jsonl' or p.name in ('plan.json','payload-private.json','target-private.json',
                 'http-result.json','finished.json','supervisor-started.json','worker-started.json',
-                'network-started.json','http-lease.json','stop-request.json','post-unlock-claimed.json'):
+                'network-started.json','http-lease.json','stop-request.json','post-unlock-claimed.json') or (management and p.name in ('worker-finished.json','run-window.json')):
             raw=p.read_bytes()
             if len(raw)>5000000: raise RuntimeError('log_too_large')
             files[p.name]={'data':base64.b64encode(raw).decode(),'sha256':hashlib.sha256(raw).hexdigest()}
@@ -214,12 +240,15 @@ secure_root_file(pathlib.Path('/var/root/las-managed-control.py'),0o600)
 q=json.load(sys.stdin)
 if os.getuid()!=0: raise RuntimeError('root_required')
 if q.get('action')=='probe':
-    print(json.dumps({'fixed_root_bridge':True,'protocol':1}))
+    print(json.dumps({'fixed_root_bridge':True,'protocol':1,'management_only_supported':True}))
     raise SystemExit(0)
+management=q.get('mode')=='management-only'
+if q.get('mode') not in (None,'management-only'):raise RuntimeError('unsupported_management_mode')
+prefix='management' if management else 'lock'
 source=pathlib.Path(q['source']);label=q['label']
-if not re.fullmatch(r'/var/mobile/las-lock-[a-z0-9-]{1,40}/worker\.plist',str(source)) or source.is_symlink():
+if not re.fullmatch(r'/var/mobile/las-'+prefix+r'-[a-z0-9-]{1,40}/worker\.plist',str(source)) or source.is_symlink():
     raise RuntimeError('invalid_source')
-if not re.fullmatch(r'com\.sat0t\.line-auto-sync\.lock-[a-z0-9-]{1,40}',label): raise RuntimeError('invalid_label')
+if not re.fullmatch(r'com\.sat0t\.line-auto-sync\.'+prefix+r'-[a-z0-9-]{1,40}',label): raise RuntimeError('invalid_label')
 if label!='com.sat0t.line-auto-sync.'+source.parent.name.removeprefix('las-'): raise RuntimeError('job_label_base_mismatch')
 raw=source.read_bytes()
 if hashlib.sha256(raw).hexdigest()!=q['sha256']: raise RuntimeError('job_version_changed')
@@ -232,8 +261,18 @@ if (set(spec)!=allowed or spec.get('RunAtLoad') is not True or spec.get('Umask')
         or spec.get('EnvironmentVariables')!={'HOME':'/var/mobile'}):
     raise RuntimeError('unexpected_privileged_job_fields')
 base=source.parent
-if spec.get('ProgramArguments')!=['/var/jb/usr/bin/python3',str(base/'tools/keep_lock_delivery.py'),'supervise','--base',str(base)]:
+helper=base/'tools'/('management_probe.py' if management else 'keep_lock_delivery.py')
+if spec.get('ProgramArguments')!=['/var/jb/usr/bin/python3',str(helper),'supervise','--base',str(base)]:
     raise RuntimeError('unexpected_job_program')
+if management and q['action'] in ('install','start'):
+    if base.is_symlink() or (base/'tools').is_symlink() or helper.is_symlink():raise RuntimeError('management_source_symlink')
+    plan_path=base/'plan.json'
+    if plan_path.is_symlink():raise RuntimeError('management_plan_symlink')
+    plan=json.loads(plan_path.read_text())
+    expected={'version':1,'purpose':'management-only','work_seconds':30,'hard_seconds':45,
+              'stop_upper_seconds':50,'interval_seconds':5,'external_send':False,'line_access':False,
+              'helper_sha256':hashlib.sha256(helper.read_bytes()).hexdigest()}
+    if plan!=expected:raise RuntimeError('unexpected_management_plan')
 target=pathlib.Path('/var/root')/(label+'.plist')
 def registered(domain,timeout=5):
     r=subprocess.run(['/var/jb/bin/launchctl','print',domain+'/'+label],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
@@ -281,6 +320,18 @@ if q['action']=='install':
         with os.fdopen(os.open(str(target),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:f.write(raw)
     print(json.dumps({'installed':True}))
 elif q['action']=='start':
+    if management and any((base/name).exists() for name in ('stop-request.json','supervisor-started.json','finished.json')):
+        raise RuntimeError('management_run_already_claimed_or_stopped')
+    if management:
+        path=base/'run-window.json'
+        if path.is_symlink():raise RuntimeError('management_window_symlink')
+        window=json.loads(path.read_text())
+        started=window.get('started_epoch')
+        if (window.get('purpose')!='management-only' or type(started) not in (int,float)
+                or not all(type(window.get(k)) in (int,float) and abs(window[k]-started-seconds)<0.001
+                           for k,seconds in (('worker_deadline_epoch',30),('hard_deadline_epoch',45),('stop_upper_epoch',50)))
+                or started>time.time()+1 or time.time()>=window['hard_deadline_epoch']):
+            raise RuntimeError('management_window_not_current')
     if any(registered(d) for d in domains): raise RuntimeError('job_already_registered')
     if target.is_symlink() or target.read_bytes()!=raw: raise RuntimeError('root_plist_not_verified')
     r=subprocess.run(['/var/jb/bin/launchctl','bootstrap','system',str(target)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
@@ -632,7 +683,7 @@ def save_journal(path, value):
     os.replace(temporary, path)
 
 
-def manifest(directory):
+def manifest(directory, management_only=False):
     directory = Path(directory).resolve(strict=True)
     files = {}
     for folder in ('tools', 'runtime'):
@@ -644,21 +695,26 @@ def manifest(directory):
             raw = path.read_bytes()
             files[folder + '/' + path.name] = {'data': base64.b64encode(raw).decode(),
                                                'sha256': hashlib.sha256(raw).hexdigest()}
-    if 'tools/keep_lock_delivery.py' not in files or not any(k.startswith('runtime/') for k in files):
+    if management_only:
+        if set(files)!={'tools/management_probe.py','tools/observe_line_db.py','tools/root_bootstrap.py'}:
+            raise ManagementError('management_only_kit_required')
+    elif 'tools/keep_lock_delivery.py' not in files or not any(k.startswith('runtime/') for k in files):
         raise ManagementError('trial_helper_and_runtime_required')
     return files
 
 
-def package(repository, output):
+def package(repository, output, management_only=False):
     """Create a fresh private staging kit from reviewed repository sources."""
     repository = Path(repository).resolve(strict=True)
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ManagementError('new_private_package_directory_required')
-    sources = {'tools/' + name: repository / 'tools' / name for name in
-               ('keep_lock_delivery.py', 'observe_line_db.py', 'keep_power_lock.py')}
-    sources.update({'runtime/' + path.name: path for path in (repository / 'normal-only-rc1').glob('*.py')})
-    if len(sources) <= 3 or any(not p.is_file() or p.is_symlink() for p in sources.values()):
+    names=(('management_probe.py','observe_line_db.py') if management_only else
+           ('keep_lock_delivery.py', 'observe_line_db.py', 'keep_power_lock.py'))
+    sources = {'tools/' + name: repository / 'tools' / name for name in names}
+    if not management_only:
+        sources.update({'runtime/' + path.name: path for path in (repository / 'normal-only-rc1').glob('*.py')})
+    if (not management_only and len(sources) <= 3) or any(not p.is_file() or p.is_symlink() for p in sources.values()):
         raise ManagementError('reviewed_helper_and_runtime_sources_required')
     raw = {name: path.read_bytes() for name, path in sources.items()}
     raw['tools/root_bootstrap.py'] = root_setup_source().encode('utf-8')
@@ -668,16 +724,20 @@ def package(repository, output):
         target.parent.mkdir(mode=0o700, exist_ok=True)
         with target.open('xb') as stream:
             stream.write(data)
-    manifest(output)
+    manifest(output, management_only=management_only)
     return {'packaged_files': len(raw), 'started': False, 'private': True}
 
 
 def control(cfg, action, run, journal, base='/var/mobile/las-lock-n1', bundle=None,
-            baseline='/var/mobile/las-keep-lock-power-r3', output=None, transport=remote):
+            baseline='/var/mobile/las-keep-lock-power-r3', output=None, transport=remote,
+            management_only=False):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', run):
         raise ManagementError('invalid_run')
-    if not re.fullmatch(r'/var/mobile/las-lock-[a-z0-9-]{1,40}', base):
+    prefix='management' if management_only else 'lock'
+    if not re.fullmatch(r'/var/mobile/las-'+prefix+r'-[a-z0-9-]{1,40}', base):
         raise ManagementError('invalid_trial_base')
+    if management_only and action in ('launch-line','post-unlock-once'):
+        raise ManagementError('management_mode_has_no_line_action')
     journal = Path(journal)
     if journal.is_symlink():
         raise ManagementError('unsafe_private_journal')
@@ -687,9 +747,10 @@ def control(cfg, action, run, journal, base='/var/mobile/las-lock-n1', bundle=No
     if state.get('binding') != binding:
         raise ManagementError('journal_target_mismatch')
     request = {'action': action, 'run': run, 'base': base}
+    if management_only:request['mode']='management-only'
     if action == 'deploy':
-        request['files'] = manifest(bundle)
-    if action == 'prepare':
+        request['files'] = manifest(bundle, management_only=management_only)
+    if action == 'prepare' and not management_only:
         request['baseline'] = baseline
     if action in ('start', 'post-unlock-once'):
         key = 'start_attempted' if action == 'start' else 'post_unlock_read_attempted'
@@ -737,6 +798,8 @@ def main():
     parser.add_argument('--baseline', default='/var/mobile/las-keep-lock-power-r3')
     parser.add_argument('--bundle', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--management-only', action='store_true',
+                        help='Use only the dedicated no-LINE/no-network management heartbeat')
     args = parser.parse_args()
     os.umask(0o077)
     if args.action in ('verify-local-key', 'protect-existing-key'):
@@ -757,7 +820,7 @@ def main():
     if args.action == 'package':
         if args.repository is None or args.output is None:
             parser.error('--repository and --output required')
-        print(json.dumps(package(args.repository, args.output)))
+        print(json.dumps(package(args.repository, args.output, management_only=args.management_only)))
         return
     if args.config is None or args.journal is None or args.run is None:
         parser.error('--config, --journal and --run required')
@@ -766,7 +829,7 @@ def main():
     if args.action == 'fetch' and args.output is None:
         parser.error('--output required')
     result = control(load_config(args.config), args.action, args.run, args.journal, args.base,
-                     args.bundle, args.baseline, args.output)
+                     args.bundle, args.baseline, args.output, management_only=args.management_only)
     print(json.dumps(result))
 
 
